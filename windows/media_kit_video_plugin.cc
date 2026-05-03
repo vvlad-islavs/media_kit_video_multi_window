@@ -1,0 +1,253 @@
+// This file is a part of media_kit
+// (https://github.com/media-kit/media-kit).
+//
+// Copyright © 2021 & onwards, Hitesh Kumar Saini <saini123hitesh@gmail.com>.
+// All rights reserved.
+// Use of this source code is governed by MIT license that can be found in the
+// LICENSE file.
+#include "media_kit_video_plugin.h"
+#include "mirror_registry.h"
+#include "utils.h"
+
+#include <Windows.h>
+
+namespace media_kit_video {
+
+    std::unordered_map<HWND, MediaKitVideoPlugin*> MediaKitVideoPlugin::instances_;
+
+    void MediaKitVideoPlugin::RegisterWithRegistrar(
+            flutter::PluginRegistrarWindows* registrar) {
+        auto plugin = std::make_unique<MediaKitVideoPlugin>(registrar);
+        registrar->AddPlugin(std::move(plugin));
+    }
+
+    MediaKitVideoPlugin::MediaKitVideoPlugin(
+            flutter::PluginRegistrarWindows* registrar)
+            : registrar_(registrar),
+              video_output_manager_(std::make_unique<VideoOutputManager>(registrar)) {
+        flutter_window_ =
+                ::GetAncestor(registrar->GetView()->GetNativeWindow(), GA_ROOT);
+        original_window_proc_ = reinterpret_cast<WNDPROC>(
+                ::SetWindowLongPtr(flutter_window_, GWLP_WNDPROC,
+                                   reinterpret_cast<LONG_PTR>(WindowProcDelegate)));
+        instances_[flutter_window_] = this;
+
+        channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+                registrar->messenger(), "com.alexmercerind/media_kit_video",
+                        &flutter::StandardMethodCodec::GetInstance());
+        channel_->SetMethodCallHandler([&](const auto& call, auto result) {
+            HandleMethodCall(call, std::move(result));
+        });
+    }
+
+    MediaKitVideoPlugin::~MediaKitVideoPlugin() {
+        // Remove all mirrors registered via this engine's TextureRegistrar.
+        // Handles the case where a secondary window closes without DisposeMirror
+        // being called from the Dart side.  Logs a warning if stale mirrors exist.
+        MirrorRegistry::CleanupRegistrar(registrar_->texture_registrar());
+
+        instances_.erase(flutter_window_);
+        if (flutter_window_ && ::IsWindow(flutter_window_) && original_window_proc_) {
+            ::SetWindowLongPtr(flutter_window_, GWLP_WNDPROC,
+                               reinterpret_cast<LONG_PTR>(original_window_proc_));
+        }
+    }
+
+    void MediaKitVideoPlugin::RunOnMainThread(std::function<void()> task) {
+        if (!flutter_window_) {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(main_thread_tasks_mutex_);
+            main_thread_tasks_.push(std::move(task));
+        }
+
+        ::PostMessage(flutter_window_, kMainThreadTaskMessage, 0, 0);
+    }
+
+    LRESULT CALLBACK MediaKitVideoPlugin::WindowProcDelegate(HWND hwnd,
+    UINT message,
+            WPARAM wParam,
+    LPARAM lParam) {
+    auto it = instances_.find(hwnd);
+    if (it != instances_.end()) {
+    auto* plugin = it->second;
+    if (message == kMainThreadTaskMessage) {
+    plugin->ProcessMainThreadTasks();
+    return 0;
+}
+if (plugin->original_window_proc_) {
+return ::CallWindowProc(plugin->original_window_proc_, hwnd, message,
+wParam, lParam);
+}
+}
+
+return ::DefWindowProc(hwnd, message, wParam, lParam);
+}
+
+void MediaKitVideoPlugin::ProcessMainThreadTasks() {
+    std::queue<std::function<void()>> tasks_to_execute;
+
+    {
+        std::lock_guard<std::mutex> lock(main_thread_tasks_mutex_);
+        tasks_to_execute.swap(main_thread_tasks_);
+    }
+
+    while (!tasks_to_execute.empty()) {
+        auto task = std::move(tasks_to_execute.front());
+        tasks_to_execute.pop();
+
+        try {
+            task();
+        } catch (...) {
+        }
+    }
+}
+
+void MediaKitVideoPlugin::HandleMethodCall(
+        const flutter::MethodCall<flutter::EncodableValue>& method_call,
+        std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    if (method_call.method_name().compare("VideoOutputManager.Create") == 0) {
+        auto arguments = std::get<flutter::EncodableMap>(*method_call.arguments());
+        auto handle =
+                std::get<std::string>(arguments[flutter::EncodableValue("handle")]);
+        auto configuration = std::get<flutter::EncodableMap>(
+                arguments[flutter::EncodableValue("configuration")]);
+
+        auto handle_value = std::stoll(handle);
+        auto configuration_value = VideoOutputConfiguration{};
+
+        auto configuration_width =
+                std::get<std::string>(configuration[flutter::EncodableValue("width")]);
+        auto configuration_height =
+                std::get<std::string>(configuration[flutter::EncodableValue("height")]);
+        auto configuration_enable_hardware_acceleration = std::get<bool>(
+                configuration[flutter::EncodableValue("enableHardwareAcceleration")]);
+        if (configuration_width.compare("null") != 0) {
+            configuration_value.width =
+                    static_cast<int64_t>(std::stoll(configuration_width.c_str()));
+        }
+        if (configuration_height.compare("null") != 0) {
+            configuration_value.height =
+                    static_cast<int64_t>(std::stoll(configuration_height.c_str()));
+        }
+        configuration_value.enable_hardware_acceleration =
+                configuration_enable_hardware_acceleration;
+
+        video_output_manager_->Create(
+                handle_value, configuration_value,
+                [this, handle = handle_value](auto id, auto width, auto height) {
+                    RunOnMainThread([=]() {
+                        channel_->InvokeMethod(
+                                "VideoOutput.Resize",
+                                std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
+                                        {
+                                                flutter::EncodableValue("handle"),
+                                                flutter::EncodableValue(handle),
+                                        },
+                                        {
+                                                flutter::EncodableValue("id"),
+                                                flutter::EncodableValue(id),
+                                        },
+                                        {
+                                                flutter::EncodableValue("rect"),
+                                                flutter::EncodableValue(flutter::EncodableMap{
+                                                        {
+                                                                flutter::EncodableValue("left"),
+                                                                flutter::EncodableValue(0),
+                                                        },
+                                                        {
+                                                                flutter::EncodableValue("top"),
+                                                                flutter::EncodableValue(0),
+                                                        },
+                                                        {
+                                                                flutter::EncodableValue("width"),
+                                                                flutter::EncodableValue(width),
+                                                        },
+                                                        {
+                                                                flutter::EncodableValue("height"),
+                                                                flutter::EncodableValue(height),
+                                                        },
+                                                }),
+                                        },
+                                }),
+                                nullptr);
+                    });
+                });
+        result->Success(flutter::EncodableValue(std::monostate{}));
+    } else if (method_call.method_name().compare("VideoOutputManager.Dispose") ==
+               0) {
+        auto arguments = std::get<flutter::EncodableMap>(*method_call.arguments());
+        auto handle =
+                std::get<std::string>(arguments[flutter::EncodableValue("handle")]);
+        auto handle_value = static_cast<int64_t>(std::stoll(handle.c_str()));
+        video_output_manager_->Dispose(handle_value);
+        result->Success(flutter::EncodableValue(std::monostate{}));
+    } else if (method_call.method_name().compare("VideoOutputManager.SetSize") ==
+               0) {
+        auto arguments = std::get<flutter::EncodableMap>(*method_call.arguments());
+        auto handle =
+                std::get<std::string>(arguments[flutter::EncodableValue("handle")]);
+        auto width =
+                std::get<std::string>(arguments[flutter::EncodableValue("width")]);
+        auto height =
+                std::get<std::string>(arguments[flutter::EncodableValue("height")]);
+        auto handle_value = static_cast<int64_t>(std::stoll(handle.c_str()));
+        auto width_value = std::optional<int64_t>{};
+        auto height_value = std::optional<int64_t>{};
+        if (width.compare("null") != 0) {
+            width_value = static_cast<int64_t>(std::stoll(width.c_str()));
+        }
+        if (height.compare("null") != 0) {
+            height_value = static_cast<int64_t>(std::stoll(height.c_str()));
+        }
+        video_output_manager_->SetSize(handle_value, width_value, height_value);
+        result->Success(flutter::EncodableValue(std::monostate{}));
+    } else if (method_call.method_name().compare(
+            "VideoOutputManager.CreateMirror") == 0) {
+        // Returns a local texture_id (in this engine) that mirrors the primary
+        // texture identified by source_texture_id (from another engine).
+        // Arguments: {"handle": "<source_texture_id as string>"}
+        // Result:    int64 mirror_texture_id, or 0 on failure.
+        auto arguments = std::get<flutter::EncodableMap>(*method_call.arguments());
+        auto source_texture_id_str =
+                std::get<std::string>(arguments[flutter::EncodableValue("handle")]);
+        auto source_texture_id =
+                static_cast<int64_t>(std::stoll(source_texture_id_str));
+        auto mirror_id = MirrorRegistry::CreateMirror(
+                source_texture_id, registrar_->texture_registrar());
+        result->Success(flutter::EncodableValue(mirror_id));
+    } else if (method_call.method_name().compare(
+            "VideoOutputManager.DisposeMirror") == 0) {
+        // Arguments: {"handle": "<source_texture_id>", "id": "<mirror_texture_id>"}
+        auto arguments = std::get<flutter::EncodableMap>(*method_call.arguments());
+        auto source_texture_id_str =
+                std::get<std::string>(arguments[flutter::EncodableValue("handle")]);
+        auto mirror_texture_id_str =
+                std::get<std::string>(arguments[flutter::EncodableValue("id")]);
+        auto source_texture_id =
+                static_cast<int64_t>(std::stoll(source_texture_id_str));
+        auto mirror_texture_id =
+                static_cast<int64_t>(std::stoll(mirror_texture_id_str));
+        MirrorRegistry::DisposeMirror(source_texture_id, mirror_texture_id,
+                                      registrar_->texture_registrar());
+        result->Success(flutter::EncodableValue(std::monostate{}));
+    } else if (method_call.method_name().compare("Utils.EnterNativeFullscreen") ==
+               0) {
+        auto window =
+                ::GetAncestor(registrar_->GetView()->GetNativeWindow(), GA_ROOT);
+        Utils::EnterNativeFullscreen(window);
+        result->Success(flutter::EncodableValue(std::monostate{}));
+    } else if (method_call.method_name().compare("Utils.ExitNativeFullscreen") ==
+               0) {
+        auto window =
+                ::GetAncestor(registrar_->GetView()->GetNativeWindow(), GA_ROOT);
+        Utils::ExitNativeFullscreen(window);
+        result->Success(flutter::EncodableValue(std::monostate{}));
+    } else {
+        result->NotImplemented();
+    }
+}
+
+}  // namespace media_kit_video
